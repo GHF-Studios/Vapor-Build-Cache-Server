@@ -22,9 +22,13 @@ fn test_config() -> BuildCacheConfig {
         "0.5.0".to_owned(),
         "a".repeat(64),
         "b".repeat(64),
-        "vapor-dev-v1".to_owned(),
+        "f".repeat(64),
         "test-build-cache-key".to_owned(),
         public_key,
+        HashMap::from([
+            ("x86_64-unknown-linux-gnu".to_owned(), "x86_64-unknown-linux-gnu".to_owned()),
+            ("x86_64-pc-windows-gnullvm".to_owned(), "x86_64-pc-windows-msvc".to_owned()),
+        ]),
         HashMap::from([
             ("x86_64-unknown-linux-gnu".to_owned(), "c".repeat(64)),
             ("x86_64-pc-windows-gnullvm".to_owned(), "d".repeat(64)),
@@ -124,11 +128,17 @@ async fn operation_issue_rejects_missing_or_wrong_orchestrator_credential() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
+                        "schema_version": 2,
                         "operation_id": "00000000-0000-4000-8000-000000000001",
                         "target_triple": "x86_64-unknown-linux-gnu",
+                        "key_id": "test-build-cache-key",
                         "vapor_version": "0.5.0",
                         "vapor_lock_sha256": "a".repeat(64),
-                        "toolchain_lock_sha256": "b".repeat(64)
+                        "toolchain_lock_sha256": "b".repeat(64),
+                        "build_host_triple": "x86_64-unknown-linux-gnu",
+                        "build_recipe_sha256": "f".repeat(64),
+                        "builder_environment_digest": "c".repeat(64),
+                        "source_manifest_sha256": "d".repeat(64)
                     }))
                     .unwrap(),
                 ))
@@ -147,11 +157,17 @@ async fn signed_candidate_promotes_and_serves_matching_snapshot() {
     let app = router(config.clone());
     let operation = "00000000-0000-4000-8000-000000000001";
     let request = json!({
+        "schema_version": 2,
         "operation_id": operation,
         "target_triple": "x86_64-unknown-linux-gnu",
+        "key_id": "test-build-cache-key",
         "vapor_version": "0.5.0",
         "vapor_lock_sha256": "a".repeat(64),
-        "toolchain_lock_sha256": "b".repeat(64)
+        "toolchain_lock_sha256": "b".repeat(64),
+        "build_host_triple": "x86_64-unknown-linux-gnu",
+        "build_recipe_sha256": "f".repeat(64),
+        "builder_environment_digest": "c".repeat(64),
+        "source_manifest_sha256": "d".repeat(64)
     });
     let ticket_response = app
         .clone()
@@ -171,14 +187,16 @@ async fn signed_candidate_promotes_and_serves_matching_snapshot() {
 
     let archive = b"compressed target snapshot";
     let manifest = BuildSnapshotManifest {
-        schema_version: 1,
+        schema_version: 2,
         key_id: "test-build-cache-key".to_owned(),
         vapor_version: "0.5.0".to_owned(),
         vapor_lock_sha256: "a".repeat(64),
         toolchain_lock_sha256: "b".repeat(64),
+        build_host_triple: "x86_64-unknown-linux-gnu".to_owned(),
         target_triple: "x86_64-unknown-linux-gnu".to_owned(),
-        build_recipe_id: "vapor-dev-v1".to_owned(),
+        build_recipe_sha256: "f".repeat(64),
         builder_environment_digest: "c".repeat(64),
+        source_manifest_sha256: "d".repeat(64),
         archive_sha256: format!("{:x}", Sha256::digest(archive)),
         archive_size: archive.len() as u64,
         created_at_utc: "2026-11-02T10:30:00Z".to_owned(),
@@ -233,6 +251,53 @@ async fn signed_candidate_promotes_and_serves_matching_snapshot() {
         .unwrap();
     assert_eq!(manifest_response.status(), StatusCode::OK);
     assert_eq!(manifest_response.headers()["cache-control"], "no-store");
+    let generation = manifest_response.headers()["etag"].clone();
+    assert_eq!(generation.to_str().unwrap().len(), 66);
+
+    let unpinned_signature = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/targets/x86_64-unknown-linux-gnu/current/manifest.json.sig")
+                .header("x-vapor-client-version", "0.5.0")
+                .header("x-vapor-lock-sha256", "a".repeat(64))
+                .header("x-vapor-toolchain-lock-sha256", "b".repeat(64))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unpinned_signature.status(), StatusCode::PRECONDITION_REQUIRED);
+
+    let stale_signature = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/targets/x86_64-unknown-linux-gnu/current/manifest.json.sig")
+                .header("x-vapor-client-version", "0.5.0")
+                .header("x-vapor-lock-sha256", "a".repeat(64))
+                .header("x-vapor-toolchain-lock-sha256", "b".repeat(64))
+                .header("if-match", format!("\"{}\"", "0".repeat(64)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_signature.status(), StatusCode::PRECONDITION_FAILED);
+
+    let signature_response = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/targets/x86_64-unknown-linux-gnu/current/manifest.json.sig")
+                .header("x-vapor-client-version", "0.5.0")
+                .header("x-vapor-lock-sha256", "a".repeat(64))
+                .header("x-vapor-toolchain-lock-sha256", "b".repeat(64))
+                .header("if-match", generation.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signature_response.status(), StatusCode::OK);
+    assert_eq!(signature_response.headers()["etag"], generation);
 
     let archive_response = app
         .oneshot(
@@ -240,6 +305,7 @@ async fn signed_candidate_promotes_and_serves_matching_snapshot() {
                 .header("x-vapor-client-version", "0.5.0")
                 .header("x-vapor-lock-sha256", "a".repeat(64))
                 .header("x-vapor-toolchain-lock-sha256", "b".repeat(64))
+                .header("if-match", generation)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -264,11 +330,17 @@ async fn signed_candidate_rejects_mismatch_without_replacing_current() {
     tokio::fs::write(&current, "old-snapshot\n").await.unwrap();
     let app = router(config.clone());
     let request = json!({
+        "schema_version": 2,
         "operation_id": "00000000-0000-4000-8000-000000000002",
         "target_triple": "x86_64-unknown-linux-gnu",
+        "key_id": "test-build-cache-key",
         "vapor_version": "0.5.0",
         "vapor_lock_sha256": "a".repeat(64),
-        "toolchain_lock_sha256": "b".repeat(64)
+        "toolchain_lock_sha256": "b".repeat(64),
+        "build_host_triple": "x86_64-unknown-linux-gnu",
+        "build_recipe_sha256": "f".repeat(64),
+        "builder_environment_digest": "c".repeat(64),
+        "source_manifest_sha256": "d".repeat(64)
     });
     let ticket_response = app
         .clone()
@@ -288,14 +360,16 @@ async fn signed_candidate_rejects_mismatch_without_replacing_current() {
         .to_owned();
     let archive = b"candidate archive";
     let mut manifest = BuildSnapshotManifest {
-        schema_version: 1,
+        schema_version: 2,
         key_id: "test-build-cache-key".to_owned(),
         vapor_version: "0.5.0".to_owned(),
         vapor_lock_sha256: "a".repeat(64),
         toolchain_lock_sha256: "b".repeat(64),
+        build_host_triple: "x86_64-unknown-linux-gnu".to_owned(),
         target_triple: "x86_64-unknown-linux-gnu".to_owned(),
-        build_recipe_id: "vapor-dev-v1".to_owned(),
+        build_recipe_sha256: "f".repeat(64),
         builder_environment_digest: "c".repeat(64),
+        source_manifest_sha256: "d".repeat(64),
         archive_sha256: format!("{:x}", Sha256::digest(archive)),
         archive_size: archive.len() as u64,
         created_at_utc: "2026-11-02T10:30:00Z".to_owned(),

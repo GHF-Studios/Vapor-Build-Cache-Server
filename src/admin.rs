@@ -280,9 +280,19 @@ mod tests {
             "0.5.0".to_owned(),
             vapor_lock.clone(),
             toolchain_lock.clone(),
-            "test-recipe".to_owned(),
+            "c".repeat(64),
             "test-key".to_owned(),
             [1_u8; 32],
+            HashMap::from([
+                (
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                ),
+                (
+                    "x86_64-pc-windows-gnullvm".to_owned(),
+                    "x86_64-pc-windows-msvc".to_owned(),
+                ),
+            ]),
             HashMap::from([
                 ("x86_64-unknown-linux-gnu".to_owned(), "c".repeat(64)),
                 ("x86_64-pc-windows-gnullvm".to_owned(), "d".repeat(64)),
@@ -366,9 +376,19 @@ mod tests {
             "0.5.0".to_owned(),
             "c".repeat(64),
             toolchain_lock,
-            "test-recipe".to_owned(),
+            "c".repeat(64),
             "test-key".to_owned(),
             public_key,
+            HashMap::from([
+                (
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                ),
+                (
+                    "x86_64-pc-windows-gnullvm".to_owned(),
+                    "x86_64-pc-windows-msvc".to_owned(),
+                ),
+            ]),
             HashMap::from([
                 ("x86_64-unknown-linux-gnu".to_owned(), "d".repeat(64)),
                 ("x86_64-pc-windows-gnullvm".to_owned(), "e".repeat(64)),
@@ -377,14 +397,16 @@ mod tests {
         );
         let archive = b"signed compiler snapshot";
         let manifest = crate::BuildSnapshotManifest {
-            schema_version: 1,
+            schema_version: 2,
             key_id: "test-key".to_owned(),
             vapor_version: "0.5.0".to_owned(),
             vapor_lock_sha256: old_vapor_lock.clone(),
             toolchain_lock_sha256: "b".repeat(64),
+            build_host_triple: "x86_64-unknown-linux-gnu".to_owned(),
             target_triple: "x86_64-unknown-linux-gnu".to_owned(),
-            build_recipe_id: "test-recipe".to_owned(),
+            build_recipe_sha256: "c".repeat(64),
             builder_environment_digest: "d".repeat(64),
+            source_manifest_sha256: "f".repeat(64),
             archive_sha256: crate::digest_hex(archive),
             archive_size: archive.len() as u64,
             created_at_utc: "2026-11-07T00:00:00Z".to_owned(),
@@ -489,9 +511,19 @@ mod tests {
             "0.5.0".to_owned(),
             "a".repeat(64),
             "b".repeat(64),
-            "test-recipe".to_owned(),
+            "c".repeat(64),
             "test-key".to_owned(),
             [1_u8; 32],
+            HashMap::from([
+                (
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                ),
+                (
+                    "x86_64-pc-windows-gnullvm".to_owned(),
+                    "x86_64-pc-windows-msvc".to_owned(),
+                ),
+            ]),
             HashMap::from([
                 ("x86_64-unknown-linux-gnu".to_owned(), "c".repeat(64)),
                 ("x86_64-pc-windows-gnullvm".to_owned(), "d".repeat(64)),
@@ -519,9 +551,19 @@ mod tests {
             "0.5.0".to_owned(),
             "a".repeat(64),
             "b".repeat(64),
-            "test-recipe".to_owned(),
+            "c".repeat(64),
             "test-key".to_owned(),
             [1_u8; 32],
+            HashMap::from([
+                (
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                ),
+                (
+                    "x86_64-pc-windows-gnullvm".to_owned(),
+                    "x86_64-pc-windows-msvc".to_owned(),
+                ),
+            ]),
             HashMap::from([
                 ("x86_64-unknown-linux-gnu".to_owned(), "c".repeat(64)),
                 ("x86_64-pc-windows-gnullvm".to_owned(), "d".repeat(64)),

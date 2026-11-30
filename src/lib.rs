@@ -2,12 +2,13 @@ mod admin;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use futures_core::Stream;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{self, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
@@ -17,10 +18,11 @@ use std::env;
 use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::io::ReaderStream;
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -36,9 +38,10 @@ pub struct BuildCacheConfig {
     client_version: Option<String>,
     vapor_lock_sha256: Option<String>,
     toolchain_lock_sha256: Option<String>,
-    build_recipe_id: Option<String>,
+    build_recipe_sha256: Option<String>,
     key_id: Option<String>,
     signing_public_key: Option<[u8; 32]>,
+    build_host_triples: HashMap<String, String>,
     builder_environment: HashMap<String, String>,
     orchestrator_token: Option<String>,
     max_archive_bytes: u64,
@@ -48,17 +51,23 @@ pub struct BuildCacheConfig {
 impl BuildCacheConfig {
     pub fn from_env() -> Self {
         let mut builder_environment = HashMap::new();
-        for (target, variable) in [
+        let mut build_host_triples = HashMap::new();
+        for (target, host_variable, environment_variable) in [
             (
                 "x86_64-unknown-linux-gnu",
+                "VAPOR_BUILD_CACHE_LINUX_BUILD_HOST_TRIPLE",
                 "VAPOR_BUILD_CACHE_LINUX_ENVIRONMENT_DIGEST",
             ),
             (
                 "x86_64-pc-windows-gnullvm",
+                "VAPOR_BUILD_CACHE_WINDOWS_BUILD_HOST_TRIPLE",
                 "VAPOR_BUILD_CACHE_WINDOWS_ENVIRONMENT_DIGEST",
             ),
         ] {
-            if let Ok(value) = env::var(variable) {
+            if let Ok(value) = env::var(host_variable) {
+                build_host_triples.insert(target.to_owned(), value);
+            }
+            if let Ok(value) = env::var(environment_variable) {
                 builder_environment.insert(target.to_owned(), value);
             }
         }
@@ -77,9 +86,10 @@ impl BuildCacheConfig {
             client_version: env::var("VAPOR_BUILD_CACHE_CLIENT_VERSION").ok(),
             vapor_lock_sha256: env::var("VAPOR_BUILD_CACHE_VAPOR_LOCK_SHA256").ok(),
             toolchain_lock_sha256: env::var("VAPOR_BUILD_CACHE_TOOLCHAIN_LOCK_SHA256").ok(),
-            build_recipe_id: env::var("VAPOR_BUILD_CACHE_RECIPE_ID").ok(),
+            build_recipe_sha256: env::var("VAPOR_BUILD_CACHE_RECIPE_SHA256").ok(),
             key_id: env::var("VAPOR_BUILD_CACHE_KEY_ID").ok(),
             signing_public_key,
+            build_host_triples,
             builder_environment,
             orchestrator_token: env::var("VAPOR_BUILD_CACHE_ORCHESTRATOR_TOKEN")
                 .ok()
@@ -95,9 +105,10 @@ impl BuildCacheConfig {
         client_version: String,
         vapor_lock_sha256: String,
         toolchain_lock_sha256: String,
-        build_recipe_id: String,
+        build_recipe_sha256: String,
         key_id: String,
         signing_public_key: [u8; 32],
+        build_host_triples: HashMap<String, String>,
         builder_environment: HashMap<String, String>,
         orchestrator_token: String,
     ) -> Self {
@@ -106,9 +117,10 @@ impl BuildCacheConfig {
             client_version: Some(client_version),
             vapor_lock_sha256: Some(vapor_lock_sha256),
             toolchain_lock_sha256: Some(toolchain_lock_sha256),
-            build_recipe_id: Some(build_recipe_id),
+            build_recipe_sha256: Some(build_recipe_sha256),
             key_id: Some(key_id),
             signing_public_key: Some(signing_public_key),
+            build_host_triples,
             builder_environment,
             orchestrator_token: Some(orchestrator_token),
             max_archive_bytes: MAX_ARCHIVE_BYTES,
@@ -123,9 +135,16 @@ impl BuildCacheConfig {
                 .toolchain_lock_sha256
                 .as_deref()
                 .is_some_and(valid_digest)
-            && self.build_recipe_id.as_deref().is_some_and(valid_segment)
+            && self
+                .build_recipe_sha256
+                .as_deref()
+                .is_some_and(valid_digest)
             && self.key_id.as_deref().is_some_and(valid_segment)
             && self.signing_public_key.is_some()
+            && self
+                .build_host_triples
+                .get(target)
+                .is_some_and(|value| valid_build_host_triple(value))
             && self
                 .builder_environment
                 .get(target)
@@ -137,13 +156,14 @@ impl BuildCacheConfig {
 struct AppState {
     config: Arc<BuildCacheConfig>,
     tickets: Arc<Mutex<HashMap<String, OperationTicket>>>,
-    promotions: Arc<HashMap<&'static str, Mutex<()>>>,
+    promotions: Arc<HashMap<&'static str, Arc<RwLock<()>>>>,
 }
 
 #[derive(Clone)]
 struct OperationTicket {
     operation_id: String,
-    target: String,
+    identity: SnapshotIdentity,
+    signing_public_key: [u8; 32],
     expires_at: Instant,
 }
 
@@ -155,22 +175,78 @@ pub struct BuildSnapshotManifest {
     pub vapor_version: String,
     pub vapor_lock_sha256: String,
     pub toolchain_lock_sha256: String,
+    pub build_host_triple: String,
     pub target_triple: String,
-    pub build_recipe_id: String,
+    pub build_recipe_sha256: String,
     pub builder_environment_digest: String,
+    pub source_manifest_sha256: String,
     pub archive_sha256: String,
     pub archive_size: u64,
     pub created_at_utc: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OperationRequest {
-    operation_id: String,
-    target_triple: String,
+// Operation tickets bind the complete signed candidate identity, including
+// producer release and source provenance. Current-pointer compatibility is a
+// narrower comparison implemented by snapshot_compatibility_matches_config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SnapshotIdentity {
+    key_id: String,
     vapor_version: String,
     vapor_lock_sha256: String,
     toolchain_lock_sha256: String,
+    build_host_triple: String,
+    target_triple: String,
+    build_recipe_sha256: String,
+    builder_environment_digest: String,
+    source_manifest_sha256: String,
+}
+
+impl BuildSnapshotManifest {
+    fn identity(&self) -> SnapshotIdentity {
+        SnapshotIdentity {
+            key_id: self.key_id.clone(),
+            vapor_version: self.vapor_version.clone(),
+            vapor_lock_sha256: self.vapor_lock_sha256.clone(),
+            toolchain_lock_sha256: self.toolchain_lock_sha256.clone(),
+            build_host_triple: self.build_host_triple.clone(),
+            target_triple: self.target_triple.clone(),
+            build_recipe_sha256: self.build_recipe_sha256.clone(),
+            builder_environment_digest: self.builder_environment_digest.clone(),
+            source_manifest_sha256: self.source_manifest_sha256.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperationRequest {
+    schema_version: u32,
+    operation_id: String,
+    target_triple: String,
+    key_id: String,
+    vapor_version: String,
+    vapor_lock_sha256: String,
+    toolchain_lock_sha256: String,
+    build_host_triple: String,
+    build_recipe_sha256: String,
+    builder_environment_digest: String,
+    source_manifest_sha256: String,
+}
+
+impl OperationRequest {
+    fn identity(&self) -> SnapshotIdentity {
+        SnapshotIdentity {
+            key_id: self.key_id.clone(),
+            vapor_version: self.vapor_version.clone(),
+            vapor_lock_sha256: self.vapor_lock_sha256.clone(),
+            toolchain_lock_sha256: self.toolchain_lock_sha256.clone(),
+            build_host_triple: self.build_host_triple.clone(),
+            target_triple: self.target_triple.clone(),
+            build_recipe_sha256: self.build_recipe_sha256.clone(),
+            builder_environment_digest: self.builder_environment_digest.clone(),
+            source_manifest_sha256: self.source_manifest_sha256.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -185,8 +261,8 @@ pub fn router(config: BuildCacheConfig) -> Router {
         config: Arc::new(config),
         tickets: Arc::new(Mutex::new(HashMap::new())),
         promotions: Arc::new(HashMap::from([
-            (TARGETS[0], Mutex::new(())),
-            (TARGETS[1], Mutex::new(())),
+            (TARGETS[0], Arc::new(RwLock::new(()))),
+            (TARGETS[1], Arc::new(RwLock::new(()))),
         ])),
     };
     Router::new()
@@ -232,8 +308,8 @@ fn api_router(config: BuildCacheConfig) -> Router {
         config: Arc::new(config),
         tickets: Arc::new(Mutex::new(HashMap::new())),
         promotions: Arc::new(HashMap::from([
-            (TARGETS[0], Mutex::new(())),
-            (TARGETS[1], Mutex::new(())),
+            (TARGETS[0], Arc::new(RwLock::new(()))),
+            (TARGETS[1], Arc::new(RwLock::new(()))),
         ])),
     };
     Router::new()
@@ -302,6 +378,10 @@ async fn current_manifest(
     if !client_identity_matches(&state.config, &headers) {
         return upgrade_required();
     }
+    let Some(read_lock) = state.promotions.get(target.as_str()) else {
+        return not_found();
+    };
+    let _read_guard = read_lock.read().await;
     let Some(snapshot) = current_snapshot(&state.config, &target)
         .await
         .ok()
@@ -309,7 +389,7 @@ async fn current_manifest(
     else {
         return not_found();
     };
-    private_bytes(StatusCode::OK, "application/json", snapshot.manifest_bytes)
+    current_bytes(&snapshot, "application/json", snapshot.manifest_bytes)
 }
 
 async fn current_signature(
@@ -326,15 +406,25 @@ async fn current_signature(
     if !client_identity_matches(&state.config, &headers) {
         return upgrade_required();
     }
+    if headers.get(IF_MATCH).is_none() {
+        return StatusCode::PRECONDITION_REQUIRED.into_response();
+    }
+    let Some(read_lock) = state.promotions.get(target.as_str()) else {
+        return not_found();
+    };
+    let _read_guard = read_lock.read().await;
     let Some(snapshot) = current_snapshot(&state.config, &target)
         .await
         .ok()
         .flatten()
     else {
-        return not_found();
+        return StatusCode::PRECONDITION_FAILED.into_response();
     };
-    private_bytes(
-        StatusCode::OK,
+    if !generation_matches(&headers, &snapshot) {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    current_bytes(
+        &snapshot,
         "text/plain; charset=utf-8",
         snapshot.signature.into_bytes(),
     )
@@ -354,32 +444,46 @@ async fn current_archive(
     if !client_identity_matches(&state.config, &headers) {
         return upgrade_required();
     }
+    if headers.get(IF_MATCH).is_none() {
+        return StatusCode::PRECONDITION_REQUIRED.into_response();
+    }
+    let Some(read_lock) = state.promotions.get(target.as_str()) else {
+        return not_found();
+    };
+    let read_guard = read_lock.clone().read_owned().await;
     let Some(snapshot) = current_snapshot(&state.config, &target)
         .await
         .ok()
         .flatten()
     else {
-        return not_found();
+        return StatusCode::PRECONDITION_FAILED.into_response();
     };
+    if !generation_matches(&headers, &snapshot) {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
     let Ok(path) = existing_file_under_root(&state.config.root, &snapshot.archive_path).await
     else {
-        return not_found();
+        return StatusCode::PRECONDITION_FAILED.into_response();
     };
     let Ok(file) = fs::File::open(path).await else {
-        return not_found();
+        return StatusCode::PRECONDITION_FAILED.into_response();
     };
     let Ok(metadata) = file.metadata().await else {
         return not_found();
     };
     if metadata.len() != snapshot.manifest.archive_size {
-        return unavailable();
+        return StatusCode::PRECONDITION_FAILED.into_response();
     }
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/zstd")
         .header(CONTENT_LENGTH, metadata.len().to_string())
         .header(CACHE_CONTROL, "no-store")
-        .body(Body::from_stream(ReaderStream::new(BufReader::new(file))))
+        .header(ETAG, snapshot_etag(&snapshot))
+        .body(Body::from_stream(GuardedStream {
+            inner: ReaderStream::new(BufReader::new(file)),
+            _read_guard: read_guard,
+        }))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -397,14 +501,9 @@ async fn issue_operation(
     let Ok(Json(request)) = request else {
         return (StatusCode::BAD_REQUEST, "invalid operation request\n").into_response();
     };
-    let target = request.target_triple.as_str();
-    if !valid_operation_id(&request.operation_id)
-        || !valid_target(target)
-        || !state.config.ready_for_target(target)
-        || state.config.client_version.as_deref() != Some(request.vapor_version.as_str())
-        || state.config.vapor_lock_sha256.as_deref() != Some(request.vapor_lock_sha256.as_str())
-        || state.config.toolchain_lock_sha256.as_deref()
-            != Some(request.toolchain_lock_sha256.as_str())
+    if request.schema_version != 2
+        || !valid_operation_id(&request.operation_id)
+        || !operation_identity_matches_config(&state.config, &request.identity())
     {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -418,9 +517,14 @@ async fn issue_operation(
     }
     let token = encode_hex(&token_bytes);
     let token_hash = digest_hex(token.as_bytes());
+    let Some(signing_public_key) = state.config.signing_public_key else {
+        return unavailable();
+    };
+    let identity = request.identity();
     let ticket = OperationTicket {
         operation_id: request.operation_id,
-        target: request.target_triple,
+        identity,
+        signing_public_key,
         expires_at: Instant::now() + OPERATION_TTL,
     };
     let mut tickets = state.tickets.lock().await;
@@ -446,7 +550,7 @@ async fn submit_candidate(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if !valid_target(&target) || !state.config.ready_for_target(&target) {
+    if !valid_target(&target) {
         return not_found();
     }
     let Some(ticket_value) = headers
@@ -458,8 +562,9 @@ async fn submit_candidate(
     };
     let token_hash = digest_hex(ticket_value.as_bytes());
     let ticket = state.tickets.lock().await.remove(&token_hash);
-    let Some(ticket) =
-        ticket.filter(|ticket| ticket.expires_at > Instant::now() && ticket.target == target)
+    let Some(ticket) = ticket.filter(|ticket| {
+        ticket.expires_at > Instant::now() && ticket.identity.target_triple == target
+    })
     else {
         return unauthorized();
     };
@@ -503,8 +608,14 @@ async fn submit_candidate(
         )
             .into_response();
     };
-    if !manifest_matches(&state.config, &target, &manifest)
-        || verify_signature(&state.config, &manifest_bytes, &signature_bytes).is_err()
+    if !manifest_structure_valid(&manifest, &target, state.config.max_archive_bytes)
+        || !candidate_matches_ticket(&ticket, &manifest)
+        || verify_signature_with_key(
+            &ticket.signing_public_key,
+            &manifest_bytes,
+            &signature_bytes,
+        )
+        .is_err()
     {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -604,7 +715,7 @@ async fn submit_candidate(
         let _ = fs::remove_dir_all(&stage).await;
         return (StatusCode::NOT_FOUND, "unsupported target\n").into_response();
     };
-    let _promotion_guard = promotion_lock.lock().await;
+    let _promotion_guard = promotion_lock.write().await;
     let target_root = root.join("targets").join(&target);
     let snapshots = target_root.join("snapshots");
     if ensure_directory(target_root.clone()).await.is_err()
@@ -734,7 +845,7 @@ async fn current_snapshot_state(
     let Ok(manifest) = serde_json::from_slice::<BuildSnapshotManifest>(&manifest_bytes) else {
         return Ok(None);
     };
-    if !manifest_structure_valid(config, target, &manifest) {
+    if !manifest_structure_valid(&manifest, target, config.max_archive_bytes) {
         return Ok(None);
     }
     let signature_path =
@@ -776,21 +887,23 @@ async fn current_snapshot_state(
 }
 
 fn manifest_structure_valid(
-    config: &BuildCacheConfig,
-    target: &str,
     manifest: &BuildSnapshotManifest,
+    target: &str,
+    max_archive_bytes: u64,
 ) -> bool {
-    manifest.schema_version == 1
-        && manifest.key_id == config.key_id.as_deref().unwrap_or_default()
+    manifest.schema_version == 2
+        && valid_segment(&manifest.key_id)
         && manifest.target_triple == target
         && valid_version(&manifest.vapor_version)
         && valid_digest(&manifest.vapor_lock_sha256)
         && valid_digest(&manifest.toolchain_lock_sha256)
-        && valid_segment(&manifest.build_recipe_id)
+        && valid_build_host_triple(&manifest.build_host_triple)
+        && valid_digest(&manifest.build_recipe_sha256)
         && valid_digest(&manifest.builder_environment_digest)
+        && valid_digest(&manifest.source_manifest_sha256)
         && valid_digest(&manifest.archive_sha256)
         && manifest.archive_size > 0
-        && manifest.archive_size <= config.max_archive_bytes
+        && manifest.archive_size <= max_archive_bytes
         && valid_utc_timestamp(&manifest.created_at_utc)
 }
 
@@ -799,16 +912,48 @@ fn manifest_matches(
     target: &str,
     manifest: &BuildSnapshotManifest,
 ) -> bool {
-    manifest_structure_valid(config, target, manifest)
-        && manifest.vapor_version == config.client_version.as_deref().unwrap_or_default()
-        && manifest.vapor_lock_sha256 == config.vapor_lock_sha256.as_deref().unwrap_or_default()
-        && manifest.toolchain_lock_sha256
+    manifest_structure_valid(manifest, target, config.max_archive_bytes)
+        && manifest.key_id == config.key_id.as_deref().unwrap_or_default()
+        && snapshot_compatibility_matches_config(config, &manifest.identity())
+}
+
+fn operation_identity_matches_config(
+    config: &BuildCacheConfig,
+    identity: &SnapshotIdentity,
+) -> bool {
+    snapshot_compatibility_matches_config(config, identity)
+        && identity.vapor_version == config.client_version.as_deref().unwrap_or_default()
+        && valid_digest(&identity.source_manifest_sha256)
+}
+
+fn snapshot_compatibility_matches_config(
+    config: &BuildCacheConfig,
+    identity: &SnapshotIdentity,
+) -> bool {
+    valid_target(&identity.target_triple)
+        && config.ready_for_target(&identity.target_triple)
+        && identity.key_id == config.key_id.as_deref().unwrap_or_default()
+        && identity.vapor_lock_sha256
+            == config.vapor_lock_sha256.as_deref().unwrap_or_default()
+        && identity.toolchain_lock_sha256
             == config.toolchain_lock_sha256.as_deref().unwrap_or_default()
-        && manifest.build_recipe_id == config.build_recipe_id.as_deref().unwrap_or_default()
+        && identity.build_recipe_sha256
+            == config.build_recipe_sha256.as_deref().unwrap_or_default()
+        && config
+            .build_host_triples
+            .get(&identity.target_triple)
+            .is_some_and(|value| value == &identity.build_host_triple)
         && config
             .builder_environment
-            .get(target)
-            .is_some_and(|value| value == &manifest.builder_environment_digest)
+            .get(&identity.target_triple)
+            .is_some_and(|value| value == &identity.builder_environment_digest)
+}
+
+fn candidate_matches_ticket(
+    ticket: &OperationTicket,
+    manifest: &BuildSnapshotManifest,
+) -> bool {
+    ticket.identity == manifest.identity()
 }
 
 fn verify_signature(
@@ -817,6 +962,14 @@ fn verify_signature(
     signature_bytes: &[u8; 64],
 ) -> Result<(), ()> {
     let key = config.signing_public_key.as_ref().ok_or(())?;
+    verify_signature_with_key(key, manifest, signature_bytes)
+}
+
+fn verify_signature_with_key(
+    key: &[u8; 32],
+    manifest: &[u8],
+    signature_bytes: &[u8; 64],
+) -> Result<(), ()> {
     UnparsedPublicKey::new(&signature::ED25519, key)
         .verify(manifest, signature_bytes)
         .map_err(|_| ())
@@ -913,6 +1066,17 @@ async fn existing_file_under_root(root: &FsPath, path: &FsPath) -> std::io::Resu
 
 fn valid_target(value: &str) -> bool {
     TARGETS.contains(&value)
+}
+
+fn valid_build_host_triple(value: &str) -> bool {
+    value.len() <= 100
+        && value.split('-').count() >= 3
+        && value.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
 }
 
 fn valid_segment(value: &str) -> bool {
@@ -1056,15 +1220,51 @@ fn digest_hex(bytes: &[u8]) -> String {
     encode_hex(&Sha256::digest(bytes))
 }
 
-fn private_bytes(status: StatusCode, content_type: &'static str, bytes: Vec<u8>) -> Response {
-    let mut response = (status, bytes).into_response();
+fn snapshot_etag(snapshot: &CurrentSnapshot) -> String {
+    format!("\"{}\"", snapshot.promotion.manifest_id)
+}
+
+fn generation_matches(headers: &HeaderMap, snapshot: &CurrentSnapshot) -> bool {
+    headers
+        .get(IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == snapshot_etag(snapshot))
+}
+
+fn current_bytes(
+    snapshot: &CurrentSnapshot,
+    content_type: &'static str,
+    bytes: Vec<u8>,
+) -> Response {
+    let mut response = (StatusCode::OK, bytes).into_response();
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(value) = HeaderValue::from_str(&snapshot_etag(snapshot)) {
+        response.headers_mut().insert(ETAG, value);
+    }
     response
+}
+
+struct GuardedStream<S, G> {
+    inner: S,
+    _read_guard: G,
+}
+
+impl<S, G> Stream for GuardedStream<S, G>
+where
+    S: Stream + Unpin,
+    G: Unpin,
+{
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_next(cx)
+    }
 }
 
 fn unavailable() -> Response {
@@ -1113,6 +1313,151 @@ mod tests {
         assert!(valid_service_token(&"A".repeat(64)));
         assert!(decode_hex::<2>("00ff").is_some());
         assert!(decode_hex::<2>("00FF").is_none());
+    }
+
+    #[test]
+    fn snapshot_manifest_v2_carries_host_identity_and_signed_source_provenance() {
+        let mut value = serde_json::json!({
+            "schema_version": 2,
+            "key_id": "build-cache-test",
+            "vapor_version": "0.5.0-pre-alpha-0.1.0",
+            "vapor_lock_sha256": "a".repeat(64),
+            "toolchain_lock_sha256": "b".repeat(64),
+            "build_host_triple": "x86_64-unknown-linux-gnu",
+            "target_triple": "x86_64-unknown-linux-gnu",
+            "build_recipe_sha256": "f".repeat(64),
+            "builder_environment_digest": "c".repeat(64),
+            "source_manifest_sha256": "d".repeat(64),
+            "archive_sha256": "e".repeat(64),
+            "archive_size": 1024,
+            "created_at_utc": "2026-11-29T10:30:00Z"
+        });
+
+        let manifest: BuildSnapshotManifest = serde_json::from_value(value.clone())
+            .expect("schema-v2 manifest with host and provenance fields deserializes");
+        assert_eq!(manifest.schema_version, 2);
+        assert_eq!(manifest.build_host_triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(manifest.source_manifest_sha256, "d".repeat(64));
+
+        value.as_object_mut().unwrap().remove("source_manifest_sha256");
+        assert!(serde_json::from_value::<BuildSnapshotManifest>(value).is_err());
+
+        let mut malformed_recipe = manifest;
+        malformed_recipe.build_recipe_sha256 = "client-dev-v1".to_owned();
+        assert!(!manifest_structure_valid(
+            &malformed_recipe,
+            "x86_64-unknown-linux-gnu",
+            MAX_ARCHIVE_BYTES
+        ));
+    }
+
+    #[test]
+    fn operation_identity_pins_candidate_provenance_and_host_target_pair() {
+        let identity = SnapshotIdentity {
+            key_id: "build-cache-test".to_owned(),
+            vapor_version: "0.5.0-pre-alpha-0.1.0".to_owned(),
+            vapor_lock_sha256: "a".repeat(64),
+            toolchain_lock_sha256: "b".repeat(64),
+            build_host_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            target_triple: "x86_64-pc-windows-gnullvm".to_owned(),
+            build_recipe_sha256: "f".repeat(64),
+            builder_environment_digest: "c".repeat(64),
+            source_manifest_sha256: "d".repeat(64),
+        };
+        let ticket = OperationTicket {
+            operation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            identity: identity.clone(),
+            signing_public_key: [7; 32],
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        let manifest = BuildSnapshotManifest {
+            schema_version: 2,
+            key_id: identity.key_id.clone(),
+            vapor_version: identity.vapor_version.clone(),
+            vapor_lock_sha256: identity.vapor_lock_sha256.clone(),
+            toolchain_lock_sha256: identity.toolchain_lock_sha256.clone(),
+            build_host_triple: identity.build_host_triple.clone(),
+            target_triple: identity.target_triple.clone(),
+            build_recipe_sha256: identity.build_recipe_sha256.clone(),
+            builder_environment_digest: identity.builder_environment_digest.clone(),
+            source_manifest_sha256: identity.source_manifest_sha256.clone(),
+            archive_sha256: "e".repeat(64),
+            archive_size: 1024,
+            created_at_utc: "2026-11-29T10:30:00Z".to_owned(),
+        };
+
+        assert!(candidate_matches_ticket(&ticket, &manifest));
+
+        let mut changed_source = manifest.clone();
+        changed_source.source_manifest_sha256 = "f".repeat(64);
+        assert!(!candidate_matches_ticket(&ticket, &changed_source));
+
+        let mut changed_host = manifest.clone();
+        changed_host.build_host_triple = "x86_64-pc-windows-msvc".to_owned();
+        assert!(!candidate_matches_ticket(&ticket, &changed_host));
+
+        let mut changed_target = manifest.clone();
+        changed_target.target_triple = "x86_64-unknown-linux-gnu".to_owned();
+        assert!(!candidate_matches_ticket(&ticket, &changed_target));
+
+        let mut changed_recipe = manifest.clone();
+        changed_recipe.build_recipe_sha256 = "0".repeat(64);
+        assert!(!candidate_matches_ticket(&ticket, &changed_recipe));
+
+        let mut changed_environment = manifest.clone();
+        changed_environment.builder_environment_digest = "f".repeat(64);
+        assert!(!candidate_matches_ticket(&ticket, &changed_environment));
+
+        let mut changed_version = manifest.clone();
+        changed_version.vapor_version = "0.5.0-pre-alpha-0.2.0".to_owned();
+        assert!(!candidate_matches_ticket(&ticket, &changed_version));
+
+        let mut changed_locks = manifest;
+        changed_locks.toolchain_lock_sha256 = "f".repeat(64);
+        assert!(!candidate_matches_ticket(&ticket, &changed_locks));
+    }
+
+    #[test]
+    fn current_snapshot_provenance_does_not_select_compatibility() {
+        let target = "x86_64-unknown-linux-gnu";
+        let config = test_config(target, target);
+        let manifest = BuildSnapshotManifest {
+            schema_version: 2,
+            key_id: "build-cache-test".to_owned(),
+            vapor_version: "0.5.0-pre-alpha-0.1.0".to_owned(),
+            vapor_lock_sha256: "a".repeat(64),
+            toolchain_lock_sha256: "b".repeat(64),
+            build_host_triple: target.to_owned(),
+            target_triple: target.to_owned(),
+            build_recipe_sha256: "f".repeat(64),
+            builder_environment_digest: "c".repeat(64),
+            source_manifest_sha256: "d".repeat(64),
+            archive_sha256: "e".repeat(64),
+            archive_size: 1024,
+            created_at_utc: "2026-11-29T10:30:00Z".to_owned(),
+        };
+
+        assert!(manifest_matches(&config, target, &manifest));
+
+        let mut later_release = manifest.clone();
+        later_release.vapor_version = "0.5.0-pre-alpha-0.2.0".to_owned();
+        later_release.source_manifest_sha256 = "f".repeat(64);
+        assert!(manifest_matches(&config, target, &later_release));
+    }
+
+    fn test_config(target: &str, build_host: &str) -> BuildCacheConfig {
+        BuildCacheConfig::new(
+            env::temp_dir().join("vapor-build-cache-tests"),
+            "0.5.0-pre-alpha-0.1.0".to_owned(),
+            "a".repeat(64),
+            "b".repeat(64),
+            "f".repeat(64),
+            "build-cache-test".to_owned(),
+            [7; 32],
+            HashMap::from([(target.to_owned(), build_host.to_owned())]),
+            HashMap::from([(target.to_owned(), "c".repeat(64))]),
+            "f".repeat(64),
+        )
     }
 
     #[tokio::test]
