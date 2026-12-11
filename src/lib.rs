@@ -389,7 +389,8 @@ async fn current_manifest(
     else {
         return not_found();
     };
-    current_bytes(&snapshot, "application/json", snapshot.manifest_bytes)
+    let etag = snapshot_etag(&snapshot);
+    current_bytes(&etag, "application/json", snapshot.manifest_bytes)
 }
 
 async fn current_signature(
@@ -423,8 +424,9 @@ async fn current_signature(
     if !generation_matches(&headers, &snapshot) {
         return StatusCode::PRECONDITION_FAILED.into_response();
     }
+    let etag = snapshot_etag(&snapshot);
     current_bytes(
-        &snapshot,
+        &etag,
         "text/plain; charset=utf-8",
         snapshot.signature.into_bytes(),
     )
@@ -564,8 +566,7 @@ async fn submit_candidate(
     let ticket = state.tickets.lock().await.remove(&token_hash);
     let Some(ticket) = ticket.filter(|ticket| {
         ticket.expires_at > Instant::now() && ticket.identity.target_triple == target
-    })
-    else {
+    }) else {
         return unauthorized();
     };
     let Some(manifest_b64) = headers
@@ -933,12 +934,10 @@ fn snapshot_compatibility_matches_config(
     valid_target(&identity.target_triple)
         && config.ready_for_target(&identity.target_triple)
         && identity.key_id == config.key_id.as_deref().unwrap_or_default()
-        && identity.vapor_lock_sha256
-            == config.vapor_lock_sha256.as_deref().unwrap_or_default()
+        && identity.vapor_lock_sha256 == config.vapor_lock_sha256.as_deref().unwrap_or_default()
         && identity.toolchain_lock_sha256
             == config.toolchain_lock_sha256.as_deref().unwrap_or_default()
-        && identity.build_recipe_sha256
-            == config.build_recipe_sha256.as_deref().unwrap_or_default()
+        && identity.build_recipe_sha256 == config.build_recipe_sha256.as_deref().unwrap_or_default()
         && config
             .build_host_triples
             .get(&identity.target_triple)
@@ -949,10 +948,7 @@ fn snapshot_compatibility_matches_config(
             .is_some_and(|value| value == &identity.builder_environment_digest)
 }
 
-fn candidate_matches_ticket(
-    ticket: &OperationTicket,
-    manifest: &BuildSnapshotManifest,
-) -> bool {
+fn candidate_matches_ticket(ticket: &OperationTicket, manifest: &BuildSnapshotManifest) -> bool {
     ticket.identity == manifest.identity()
 }
 
@@ -1231,11 +1227,7 @@ fn generation_matches(headers: &HeaderMap, snapshot: &CurrentSnapshot) -> bool {
         .is_some_and(|value| value == snapshot_etag(snapshot))
 }
 
-fn current_bytes(
-    snapshot: &CurrentSnapshot,
-    content_type: &'static str,
-    bytes: Vec<u8>,
-) -> Response {
+fn current_bytes(etag: &str, content_type: &'static str, bytes: Vec<u8>) -> Response {
     let mut response = (StatusCode::OK, bytes).into_response();
     response
         .headers_mut()
@@ -1243,7 +1235,7 @@ fn current_bytes(
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(value) = HeaderValue::from_str(&snapshot_etag(snapshot)) {
+    if let Ok(value) = HeaderValue::from_str(etag) {
         response.headers_mut().insert(ETAG, value);
     }
     response
@@ -1339,7 +1331,10 @@ mod tests {
         assert_eq!(manifest.build_host_triple, "x86_64-unknown-linux-gnu");
         assert_eq!(manifest.source_manifest_sha256, "d".repeat(64));
 
-        value.as_object_mut().unwrap().remove("source_manifest_sha256");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("source_manifest_sha256");
         assert!(serde_json::from_value::<BuildSnapshotManifest>(value).is_err());
 
         let mut malformed_recipe = manifest;

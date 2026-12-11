@@ -26,8 +26,14 @@ fn test_config() -> BuildCacheConfig {
         "test-build-cache-key".to_owned(),
         public_key,
         HashMap::from([
-            ("x86_64-unknown-linux-gnu".to_owned(), "x86_64-unknown-linux-gnu".to_owned()),
-            ("x86_64-pc-windows-gnullvm".to_owned(), "x86_64-pc-windows-msvc".to_owned()),
+            (
+                "x86_64-unknown-linux-gnu".to_owned(),
+                "x86_64-unknown-linux-gnu".to_owned(),
+            ),
+            (
+                "x86_64-pc-windows-gnullvm".to_owned(),
+                "x86_64-pc-windows-msvc".to_owned(),
+            ),
         ]),
         HashMap::from([
             ("x86_64-unknown-linux-gnu".to_owned(), "c".repeat(64)),
@@ -266,7 +272,10 @@ async fn signed_candidate_promotes_and_serves_matching_snapshot() {
         )
         .await
         .unwrap();
-    assert_eq!(unpinned_signature.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(
+        unpinned_signature.status(),
+        StatusCode::PRECONDITION_REQUIRED
+    );
 
     let stale_signature = app
         .clone()
